@@ -6,7 +6,10 @@ from unittest.mock import AsyncMock, call
 from govee_local_api.light_capabilities import BASIC_CAPABILITIES
 from govee_local_api.message import SegmentColorMessages
 import pytest
-from pytest_homeassistant_custom_component.common import mock_restore_cache
+from pytest_homeassistant_custom_component.common import (
+    mock_restore_cache,
+    mock_restore_cache_with_extra_data,
+)
 
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
@@ -241,6 +244,78 @@ async def test_restore_segment_state(hass: HomeAssistant, mock_govee_api) -> Non
     state = hass.states.get(SEG.format(2))
     assert state.attributes[ATTR_RGB_COLOR] == (10, 20, 30)
     assert state.attributes[ATTR_BRIGHTNESS] == 100
+
+
+async def test_restore_segment_after_lamp_was_off(
+    hass: HomeAssistant, mock_govee_api
+) -> None:
+    """A segment that was only off because the lamp was off comes back on.
+
+    Home Assistant drops the color attributes of an off light, so the segment
+    state is kept in extra restore data.
+    """
+    mock_restore_cache_with_extra_data(
+        hass,
+        [
+            (
+                State(SEG.format(1), STATE_OFF, {}),
+                {"seg_on": True, "rgb": [255, 122, 56], "brightness": 200},
+            )
+        ],
+    )
+    await setup_light(hass, mock_govee_api)
+    state = hass.states.get(SEG.format(1))
+    assert state.state == STATE_ON
+    assert state.attributes[ATTR_RGB_COLOR] == (255, 122, 56)
+    assert state.attributes[ATTR_BRIGHTNESS] == 200
+
+
+async def test_restore_segment_switched_off(
+    hass: HomeAssistant, mock_govee_api
+) -> None:
+    """A segment switched off in Home Assistant stays off, its color is kept."""
+    mock_restore_cache_with_extra_data(
+        hass,
+        [
+            (
+                State(SEG.format(1), STATE_OFF, {}),
+                {"seg_on": False, "rgb": [0, 0, 255], "brightness": 255},
+            )
+        ],
+    )
+    await setup_light(hass, mock_govee_api)
+    assert hass.states.get(SEG.format(1)).state == STATE_OFF
+
+    await hass.services.async_call(
+        LIGHT_DOMAIN, "turn_on", {ATTR_ENTITY_ID: SEG.format(1)}, blocking=True
+    )
+    assert segment_calls(mock_govee_api) == [(1, (0, 0, 255))]
+
+
+async def test_restore_legacy_off_state(hass: HomeAssistant, mock_govee_api) -> None:
+    """An off state saved by an older version does not lock the segment off.
+
+    It cannot tell "segment off" from "lamp off", so the lamp state wins.
+    """
+    mock_restore_cache(hass, [State(SEG.format(1), STATE_OFF, {})])
+    await setup_light(hass, mock_govee_api)
+    assert hass.states.get(SEG.format(1)).state == STATE_ON
+
+
+async def test_turn_on_unknown_color_keeps_color(
+    hass: HomeAssistant, mock_govee_api
+) -> None:
+    """Switching on a lit segment whose color is unknown sends nothing.
+
+    The color may come from the Govee app or a scene; sending white would
+    overwrite it.
+    """
+    await setup_light(hass, mock_govee_api)
+    await hass.services.async_call(
+        LIGHT_DOMAIN, "turn_on", {ATTR_ENTITY_ID: SEG.format(2)}, blocking=True
+    )
+    mock_govee_api.set_segment_rgb_color.assert_not_awaited()
+    assert hass.states.get(SEG.format(2)).state == STATE_ON
 
 
 async def test_music_effects(hass: HomeAssistant, mock_govee_api) -> None:

@@ -18,7 +18,6 @@ from homeassistant.components.light import (
     LightEntityFeature,
     filter_supported_color_modes,
 )
-from homeassistant.const import STATE_ON
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv, entity_platform
@@ -28,7 +27,7 @@ from homeassistant.helpers.dispatcher import (
     async_dispatcher_send,
 )
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.helpers.restore_state import RestoredExtraData, RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
@@ -461,6 +460,22 @@ class GoveeSegmentLight(
         """Return the last color sent to this segment (None if unknown)."""
         return self._base_rgb
 
+    @property
+    @override
+    def extra_restore_state_data(self) -> RestoredExtraData:
+        """Keep the segment state apart from the light state.
+
+        Home Assistant drops the color of an off light, and a segment is off
+        whenever the lamp is, so the light state alone cannot be restored.
+        """
+        return RestoredExtraData(
+            {
+                "seg_on": self._seg_on,
+                "rgb": self._base_rgb,
+                "brightness": self._seg_brightness,
+            }
+        )
+
     @override
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Set the segment color and/or brightness."""
@@ -468,14 +483,17 @@ class GoveeSegmentLight(
             self._base_rgb = tuple(kwargs[ATTR_RGB_COLOR])  # type: ignore[assignment]
         if ATTR_BRIGHTNESS in kwargs:
             self._seg_brightness = int(kwargs[ATTR_BRIGHTNESS])
-        if self._base_rgb is None:
-            self._base_rgb = (255, 255, 255)
-
         if not self._device.on:
             await self.coordinator.turn_on(self._device)
-        await self._device.set_segment_rgb_color(
-            self._index, *scale(self._base_rgb, self._seg_brightness)
-        )
+
+        # A lit segment with an unknown color (set in the Govee app, by a scene
+        # or before a restart) keeps showing it: sending white would overwrite it.
+        if self._base_rgb is not None or not self._seg_on or ATTR_BRIGHTNESS in kwargs:
+            if self._base_rgb is None:
+                self._base_rgb = (255, 255, 255)
+            await self._device.set_segment_rgb_color(
+                self._index, *scale(self._base_rgb, self._seg_brightness)
+            )
         self._seg_on = True
         self.async_write_ha_state()
 
@@ -501,8 +519,15 @@ class GoveeSegmentLight(
     async def async_added_to_hass(self) -> None:
         """Restore the last known segment state and listen for changes."""
         await super().async_added_to_hass()
-        if (last := await self.async_get_last_state()) is not None:
-            self._seg_on = last.state == STATE_ON
+        if (extra := await self.async_get_last_extra_data()) is not None:
+            data = extra.as_dict()
+            self._seg_on = bool(data.get("seg_on", True))
+            if (rgb := data.get("rgb")) is not None:
+                self._base_rgb = tuple(rgb)  # type: ignore[assignment]
+            self._seg_brightness = int(data.get("brightness", 255))
+        elif (last := await self.async_get_last_state()) is not None:
+            # Saved by an older version: an off state cannot tell "segment off"
+            # from "lamp off", so _seg_on stays True and the lamp state wins.
             if (rgb := last.attributes.get(ATTR_RGB_COLOR)) is not None:
                 self._base_rgb = tuple(rgb)  # type: ignore[assignment]
             if (brightness := last.attributes.get(ATTR_BRIGHTNESS)) is not None:
